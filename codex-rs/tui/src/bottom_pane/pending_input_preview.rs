@@ -10,17 +10,19 @@ use crate::render::renderable::Renderable;
 use crate::wrapping::RtOptions;
 use crate::wrapping::adaptive_wrap_lines;
 
-/// Widget that displays pending steers plus follow-up messages held while a turn is in progress.
+/// Widget that displays stashed drafts, pending steers, and queued follow-up messages.
 ///
-/// The widget renders pending steers first, then rejected steers that will be
-/// resubmitted at end of turn, then ordinary queued user messages. Pending
-/// steers explain that they will be submitted after the next tool/result
-/// boundary unless the user presses Esc to interrupt and send them
-/// immediately. The edit hint at the bottom only appears when there are actual
-/// queued user messages to pop back into the composer. Because some terminals
-/// intercept certain modifier-key combinations, the displayed binding is
-/// configurable via [`set_edit_binding`](Self::set_edit_binding).
+/// The widget renders a single stashed draft preview first when present, then
+/// pending steers, rejected steers that will be resubmitted at end of turn,
+/// and finally ordinary queued user messages. Pending steers explain that they
+/// will be submitted after the next tool/result boundary unless the user
+/// presses Esc to interrupt and send them immediately. The edit hint at the
+/// bottom only appears when there are actual queued user messages to pop back
+/// into the composer. Because some terminals intercept certain modifier-key
+/// combinations, the displayed binding is configurable via
+/// [`set_edit_binding`](Self::set_edit_binding).
 pub(crate) struct PendingInputPreview {
+    pub stashed_draft: Option<String>,
     pub pending_steers: Vec<String>,
     pub rejected_steers: Vec<String>,
     pub queued_messages: Vec<String>,
@@ -34,6 +36,7 @@ const PREVIEW_LINE_LIMIT: usize = 3;
 impl PendingInputPreview {
     pub(crate) fn new() -> Self {
         Self {
+            stashed_draft: None,
             pending_steers: Vec::new(),
             rejected_steers: Vec::new(),
             queued_messages: Vec::new(),
@@ -70,7 +73,8 @@ impl PendingInputPreview {
     }
 
     fn as_renderable(&self, width: u16) -> Box<dyn Renderable> {
-        if (self.pending_steers.is_empty()
+        if (self.stashed_draft.is_none()
+            && self.pending_steers.is_empty()
             && self.rejected_steers.is_empty()
             && self.queued_messages.is_empty())
             || width < 4
@@ -80,7 +84,39 @@ impl PendingInputPreview {
 
         let mut lines = vec![];
 
+        if let Some(stashed_draft) = self.stashed_draft.as_ref() {
+            Self::push_section_header(&mut lines, width, "Stashed draft".into());
+
+            let wrapped = adaptive_wrap_lines(
+                stashed_draft
+                    .lines()
+                    .map(|line| Line::from(line.dim().italic())),
+                RtOptions::new(width as usize)
+                    .initial_indent(Line::from("  ↳ ".dim()))
+                    .subsequent_indent(Line::from("    ")),
+            );
+            Self::push_truncated_preview_lines(
+                &mut lines,
+                wrapped,
+                Line::from("    …".dim().italic()),
+            );
+
+            lines.push(
+                Line::from(vec![
+                    "    ".into(),
+                    key_hint::ctrl(KeyCode::Char('s')).into(),
+                    " / ".into(),
+                    key_hint::alt(KeyCode::Char('s')).into(),
+                    " restore now".into(),
+                ])
+                .dim(),
+            );
+        }
+
         if !self.pending_steers.is_empty() {
+            if !lines.is_empty() {
+                lines.push(Line::from(""));
+            }
             Self::push_section_header(
                 &mut lines,
                 width,
@@ -215,6 +251,32 @@ mod tests {
         queue.render(Rect::new(0, 0, width, height), &mut buf);
         assert_snapshot!(
             "render_one_message_with_shift_left_binding",
+            format!("{buf:?}")
+        );
+    }
+
+    #[test]
+    fn render_stashed_draft_only() {
+        let mut queue = PendingInputPreview::new();
+        queue.stashed_draft = Some("Stashed draft preview".to_string());
+        let width = 40;
+        let height = queue.desired_height(width);
+        let mut buf = Buffer::empty(Rect::new(0, 0, width, height));
+        queue.render(Rect::new(0, 0, width, height), &mut buf);
+        assert_snapshot!("render_stashed_draft_only", format!("{buf:?}"));
+    }
+
+    #[test]
+    fn render_stashed_draft_above_queued_messages() {
+        let mut queue = PendingInputPreview::new();
+        queue.stashed_draft = Some("Stashed draft preview".to_string());
+        queue.queued_messages.push("Hello, world!".to_string());
+        let width = 40;
+        let height = queue.desired_height(width);
+        let mut buf = Buffer::empty(Rect::new(0, 0, width, height));
+        queue.render(Rect::new(0, 0, width, height), &mut buf);
+        assert_snapshot!(
+            "render_stashed_draft_above_queued_messages",
             format!("{buf:?}")
         );
     }

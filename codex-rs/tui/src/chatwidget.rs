@@ -853,6 +853,8 @@ pub(crate) struct ChatWidget {
     suppress_initial_user_message_submit: bool,
     // User messages queued while a turn is in progress
     queued_user_messages: VecDeque<UserMessage>,
+    // Single-slot draft stash for the current thread.
+    stashed_draft: Option<ThreadComposerState>,
     // User messages that tried to steer a non-regular turn and must be retried first.
     rejected_steers_queue: VecDeque<UserMessage>,
     // Steers already submitted to core but not yet committed into history.
@@ -1029,11 +1031,64 @@ impl ThreadComposerState {
             || !self.mention_bindings.is_empty()
             || !self.pending_pastes.is_empty()
     }
+
+    fn preview_text(&self) -> String {
+        if !self.text.is_empty() {
+            let mut text = self.text.clone();
+            for (placeholder, actual) in &self.pending_pastes {
+                if text.contains(placeholder) {
+                    text = text.replace(placeholder, actual);
+                }
+            }
+            return text;
+        }
+
+        let mut parts = Vec::new();
+
+        let local_image_count = self.local_images.len();
+        if local_image_count > 0 {
+            parts.push(if local_image_count == 1 {
+                "1 local image".to_string()
+            } else {
+                format!("{local_image_count} local images")
+            });
+        }
+
+        let remote_image_count = self.remote_image_urls.len();
+        if remote_image_count > 0 {
+            parts.push(if remote_image_count == 1 {
+                "1 remote image".to_string()
+            } else {
+                format!("{remote_image_count} remote images")
+            });
+        }
+
+        let mention_count = self.mention_bindings.len();
+        if mention_count > 0 {
+            parts.push(if mention_count == 1 {
+                "1 mention".to_string()
+            } else {
+                format!("{mention_count} mentions")
+            });
+        }
+
+        let paste_count = self.pending_pastes.len();
+        if paste_count > 0 {
+            parts.push(if paste_count == 1 {
+                "1 large paste".to_string()
+            } else {
+                format!("{paste_count} large pastes")
+            });
+        }
+
+        parts.join(", ")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ThreadInputState {
     composer: Option<ThreadComposerState>,
+    stashed_draft: Option<ThreadComposerState>,
     pending_steers: VecDeque<UserMessage>,
     rejected_steers_queue: VecDeque<UserMessage>,
     queued_user_messages: VecDeque<UserMessage>,
@@ -3133,17 +3188,67 @@ impl ChatWidget {
         );
     }
 
-    pub(crate) fn capture_thread_input_state(&self) -> Option<ThreadInputState> {
-        let composer = ThreadComposerState {
+    fn capture_current_composer_state(&self) -> ThreadComposerState {
+        ThreadComposerState {
             text: self.bottom_pane.composer_text(),
             text_elements: self.bottom_pane.composer_text_elements(),
             local_images: self.bottom_pane.composer_local_images(),
             remote_image_urls: self.bottom_pane.remote_image_urls(),
             mention_bindings: self.bottom_pane.composer_mention_bindings(),
             pending_pastes: self.bottom_pane.composer_pending_pastes(),
+        }
+    }
+
+    fn restore_composer_state(&mut self, composer: ThreadComposerState) {
+        let local_image_paths = composer
+            .local_images
+            .into_iter()
+            .map(|img| img.path)
+            .collect();
+        self.set_remote_image_urls(composer.remote_image_urls);
+        self.bottom_pane.set_composer_text_with_mention_bindings(
+            composer.text,
+            composer.text_elements,
+            local_image_paths,
+            composer.mention_bindings,
+        );
+        self.bottom_pane
+            .set_composer_pending_pastes(composer.pending_pastes);
+    }
+
+    fn clear_composer_state(&mut self) {
+        self.restore_composer_state(ThreadComposerState::default());
+    }
+
+    fn stash_current_draft(&mut self) -> bool {
+        let composer = self.capture_current_composer_state();
+        if !composer.has_content() {
+            return false;
+        }
+
+        self.stashed_draft = Some(composer);
+        self.clear_composer_state();
+        self.refresh_pending_input_preview();
+        self.request_redraw();
+        true
+    }
+
+    fn restore_stashed_draft(&mut self) -> bool {
+        let Some(stashed_draft) = self.stashed_draft.take() else {
+            return false;
         };
+
+        self.restore_composer_state(stashed_draft);
+        self.refresh_pending_input_preview();
+        self.request_redraw();
+        true
+    }
+
+    pub(crate) fn capture_thread_input_state(&self) -> Option<ThreadInputState> {
+        let composer = self.capture_current_composer_state();
         Some(ThreadInputState {
             composer: composer.has_content().then_some(composer),
+            stashed_draft: self.stashed_draft.clone(),
             pending_steers: self
                 .pending_steers
                 .iter()
@@ -3164,32 +3269,13 @@ impl ChatWidget {
             self.current_collaboration_mode = input_state.current_collaboration_mode;
             self.active_collaboration_mask = input_state.active_collaboration_mask;
             self.agent_turn_running = input_state.agent_turn_running;
+            self.stashed_draft = input_state.stashed_draft;
             self.update_collaboration_mode_indicator();
             self.refresh_model_dependent_surfaces();
             if let Some(composer) = input_state.composer {
-                let local_image_paths = composer
-                    .local_images
-                    .into_iter()
-                    .map(|img| img.path)
-                    .collect();
-                self.set_remote_image_urls(composer.remote_image_urls);
-                self.bottom_pane.set_composer_text_with_mention_bindings(
-                    composer.text,
-                    composer.text_elements,
-                    local_image_paths,
-                    composer.mention_bindings,
-                );
-                self.bottom_pane
-                    .set_composer_pending_pastes(composer.pending_pastes);
+                self.restore_composer_state(composer);
             } else {
-                self.set_remote_image_urls(Vec::new());
-                self.bottom_pane.set_composer_text_with_mention_bindings(
-                    String::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                );
-                self.bottom_pane.set_composer_pending_pastes(Vec::new());
+                self.clear_composer_state();
             }
             self.pending_steers = input_state
                 .pending_steers
@@ -3207,16 +3293,10 @@ impl ChatWidget {
             self.queued_user_messages = input_state.queued_user_messages;
         } else {
             self.agent_turn_running = false;
+            self.stashed_draft = None;
             self.pending_steers.clear();
             self.rejected_steers_queue.clear();
-            self.set_remote_image_urls(Vec::new());
-            self.bottom_pane.set_composer_text_with_mention_bindings(
-                String::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-            );
-            self.bottom_pane.set_composer_pending_pastes(Vec::new());
+            self.clear_composer_state();
             self.queued_user_messages.clear();
         }
         self.turn_sleep_inhibitor
@@ -4764,6 +4844,7 @@ impl ChatWidget {
             thread_name: None,
             forked_from: None,
             queued_user_messages: VecDeque::new(),
+            stashed_draft: None,
             rejected_steers_queue: VecDeque::new(),
             pending_steers: VecDeque::new(),
             submit_pending_steers_after_interrupt: false,
@@ -4915,6 +4996,23 @@ impl ChatWidget {
             return;
         }
 
+        if key_event.kind == KeyEventKind::Press
+            && self.bottom_pane.no_modal_or_popup_active()
+            && matches!(key_event.code, KeyCode::Char('s') | KeyCode::Char('S'))
+            && matches!(
+                key_event.modifiers,
+                KeyModifiers::CONTROL | KeyModifiers::ALT
+            )
+        {
+            if self.bottom_pane.composer_is_empty() {
+                if self.restore_stashed_draft() {
+                    return;
+                }
+            } else if self.stash_current_draft() {
+                return;
+            }
+        }
+
         if matches!(key_event.code, KeyCode::Esc)
             && matches!(key_event.kind, KeyEventKind::Press | KeyEventKind::Repeat)
             && !self.pending_steers.is_empty()
@@ -4976,9 +5074,11 @@ impl ChatWidget {
                         self.reasoning_buffer.clear();
                         self.full_reasoning_buffer.clear();
                         self.set_status_header(String::from("Working"));
-                        self.submit_user_message(user_message);
-                    } else {
-                        self.queue_user_message(user_message);
+                        if self.submit_user_message(user_message) {
+                            let _ = self.restore_stashed_draft();
+                        }
+                    } else if self.queue_user_message(user_message) {
+                        let _ = self.restore_stashed_draft();
                     }
                 }
                 InputResult::Queued {
@@ -5003,7 +5103,9 @@ impl ChatWidget {
                     else {
                         return;
                     };
-                    self.queue_user_message(user_message);
+                    if self.queue_user_message(user_message) {
+                        let _ = self.restore_stashed_draft();
+                    }
                 }
                 InputResult::Command(cmd) => {
                     self.dispatch_command(cmd);
@@ -5636,21 +5738,22 @@ impl ChatWidget {
         self.app_event_tx.send(AppEvent::InsertHistoryCell(cell));
     }
 
-    fn queue_user_message(&mut self, user_message: UserMessage) {
+    fn queue_user_message(&mut self, user_message: UserMessage) -> bool {
         if !self.is_session_configured() || self.bottom_pane.is_task_running() {
             self.queued_user_messages.push_back(user_message);
             self.refresh_pending_input_preview();
+            true
         } else {
-            self.submit_user_message(user_message);
+            self.submit_user_message(user_message)
         }
     }
 
-    fn submit_user_message(&mut self, user_message: UserMessage) {
+    fn submit_user_message(&mut self, user_message: UserMessage) -> bool {
         if !self.is_session_configured() {
             tracing::warn!("cannot submit user message before session is configured; queueing");
             self.queued_user_messages.push_front(user_message);
             self.refresh_pending_input_preview();
-            return;
+            return true;
         }
         let UserMessage {
             text,
@@ -5660,7 +5763,7 @@ impl ChatWidget {
             mention_bindings,
         } = user_message;
         if text.is_empty() && local_images.is_empty() && remote_image_urls.is_empty() {
-            return;
+            return false;
         }
         if (!local_images.is_empty() || !remote_image_urls.is_empty())
             && !self.current_model_supports_images()
@@ -5672,7 +5775,7 @@ impl ChatWidget {
                 mention_bindings,
                 remote_image_urls,
             );
-            return;
+            return false;
         }
 
         let render_in_history = !self.agent_turn_running;
@@ -5688,10 +5791,10 @@ impl ChatWidget {
                         Some(USER_SHELL_COMMAND_HELP_HINT.to_string()),
                     ),
                 )));
-                return;
+                return false;
             }
             self.submit_op(AppCommand::run_user_shell_command(cmd.to_string()));
-            return;
+            return false;
         }
 
         for image_url in &remote_image_urls {
@@ -5824,7 +5927,7 @@ impl ChatWidget {
             self.add_error_message(
                 "Thread model is unavailable. Wait for the thread to finish syncing or choose a model before sending input.".to_string(),
             );
-            return;
+            return false;
         }
         let collaboration_mode = if self.collaboration_modes_enabled() {
             self.active_collaboration_mask
@@ -5864,7 +5967,7 @@ impl ChatWidget {
         );
 
         if !self.submit_op(op) {
-            return;
+            return false;
         }
 
         // Persist the text to cross-session message history. Mentions are
@@ -5924,6 +6027,7 @@ impl ChatWidget {
         }
 
         self.needs_final_message_separator = false;
+        true
     }
 
     /// Restore the blocked submission draft without losing mention resolution state.
@@ -7340,10 +7444,16 @@ impl ChatWidget {
             .iter()
             .map(|message| message.text.clone())
             .collect();
+        let stashed_draft = self
+            .stashed_draft
+            .as_ref()
+            .map(ThreadComposerState::preview_text)
+            .filter(|preview| !preview.is_empty());
         self.bottom_pane.set_pending_input_preview(
             queued_messages,
             pending_steers,
             rejected_steers,
+            stashed_draft,
         );
     }
 

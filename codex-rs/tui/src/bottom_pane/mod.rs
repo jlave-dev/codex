@@ -805,7 +805,9 @@ impl BottomPane {
         queued: Vec<String>,
         pending_steers: Vec<String>,
         rejected_steers: Vec<String>,
+        stashed_draft: Option<String>,
     ) {
+        self.pending_input_preview.stashed_draft = stashed_draft;
         self.pending_input_preview.pending_steers = pending_steers;
         self.pending_input_preview.rejected_steers = rejected_steers;
         self.pending_input_preview.queued_messages = queued;
@@ -1128,6 +1130,7 @@ impl BottomPane {
             }
             let has_pending_thread_approvals = !self.pending_thread_approvals.is_empty();
             let has_pending_input = !self.pending_input_preview.queued_messages.is_empty()
+                || self.pending_input_preview.stashed_draft.is_some()
                 || !self.pending_input_preview.pending_steers.is_empty()
                 || !self.pending_input_preview.rejected_steers.is_empty();
             let has_status_or_footer =
@@ -1530,6 +1533,7 @@ mod tests {
             vec!["Queued follow-up question".to_string()],
             Vec::new(),
             Vec::new(),
+            /*stashed_draft*/ None,
         );
 
         let width = 48;
@@ -1561,6 +1565,7 @@ mod tests {
             vec!["Queued follow-up question".to_string()],
             Vec::new(),
             Vec::new(),
+            /*stashed_draft*/ None,
         );
         pane.hide_status_indicator();
 
@@ -1593,6 +1598,7 @@ mod tests {
             vec!["Queued follow-up question".to_string()],
             Vec::new(),
             Vec::new(),
+            /*stashed_draft*/ None,
         );
 
         let width = 48;

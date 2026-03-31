@@ -109,6 +109,7 @@ use codex_protocol::items::PlanItem;
 use codex_protocol::items::TurnItem;
 use codex_protocol::items::UserMessageItem;
 use codex_protocol::models::MessagePhase;
+use codex_protocol::openai_models::InputModality;
 use codex_protocol::openai_models::ModelPreset;
 use codex_protocol::openai_models::ReasoningEffortPreset;
 use codex_protocol::openai_models::default_input_modalities;
@@ -2161,6 +2162,7 @@ async fn make_chatwidget_manual(
         show_welcome_banner: true,
         startup_tooltip_override: None,
         queued_user_messages: VecDeque::new(),
+        stashed_draft: None,
         rejected_steers_queue: VecDeque::new(),
         pending_steers: VecDeque::new(),
         submit_pending_steers_after_interrupt: false,
@@ -3983,6 +3985,7 @@ async fn restore_thread_input_state_syncs_sleep_inhibitor_state() {
 
     chat.restore_thread_input_state(Some(ThreadInputState {
         composer: None,
+        stashed_draft: None,
         pending_steers: VecDeque::new(),
         rejected_steers_queue: VecDeque::new(),
         queued_user_messages: VecDeque::new(),
@@ -4015,6 +4018,7 @@ async fn restore_thread_input_state_restores_pending_steers_without_downgrading_
 
     chat.restore_thread_input_state(Some(ThreadInputState {
         composer: None,
+        stashed_draft: None,
         pending_steers,
         rejected_steers_queue,
         queued_user_messages,
@@ -4032,6 +4036,236 @@ async fn restore_thread_input_state_restores_pending_steers_without_downgrading_
     assert_eq!(
         chat.pending_steers.front().unwrap().user_message.text,
         "pending steer"
+    );
+}
+
+#[tokio::test]
+async fn stashed_draft_round_trip_preserves_full_composer_state() {
+    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    let paste_placeholder = "[Pasted #1]";
+    let text = format!("draft $figma {paste_placeholder}");
+    let mention_start = text.find("$figma").expect("mention token");
+    let text_elements = vec![TextElement::new(
+        (mention_start..mention_start + "$figma".len()).into(),
+        Some("$figma".to_string()),
+    )];
+    let local_image_path = PathBuf::from("/tmp/stashed.png");
+    let remote_image_url = "https://example.com/stashed.png".to_string();
+    let mention_bindings = vec![MentionBinding {
+        mention: "figma".to_string(),
+        path: "/tmp/skills/figma/SKILL.md".to_string(),
+    }];
+    let pending_pastes = vec![(
+        paste_placeholder.to_string(),
+        "very large pasted payload".to_string(),
+    )];
+
+    chat.set_remote_image_urls(vec![remote_image_url.clone()]);
+    chat.bottom_pane.set_composer_text_with_mention_bindings(
+        text.clone(),
+        text_elements.clone(),
+        vec![local_image_path.clone()],
+        mention_bindings.clone(),
+    );
+    chat.bottom_pane
+        .set_composer_pending_pastes(pending_pastes.clone());
+
+    assert!(chat.stash_current_draft());
+    assert!(chat.restore_stashed_draft());
+
+    assert_eq!(chat.bottom_pane.composer_text(), text);
+    assert_eq!(chat.bottom_pane.composer_text_elements(), text_elements);
+    assert_eq!(
+        chat.bottom_pane.composer_local_image_paths(),
+        vec![local_image_path]
+    );
+    assert_eq!(chat.remote_image_urls(), vec![remote_image_url]);
+    assert_eq!(chat.bottom_pane.composer_pending_pastes(), pending_pastes);
+    assert_eq!(chat.bottom_pane.take_mention_bindings(), mention_bindings);
+    assert!(chat.stashed_draft.is_none());
+}
+
+#[tokio::test]
+async fn ctrl_s_stashes_when_composer_non_empty() {
+    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.bottom_pane
+        .set_composer_text("draft to stash".to_string(), Vec::new(), Vec::new());
+
+    chat.handle_key_event(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+
+    assert!(chat.bottom_pane.composer_text().is_empty());
+    assert_eq!(
+        chat.stashed_draft.as_ref().map(|draft| draft.text.as_str()),
+        Some("draft to stash")
+    );
+}
+
+#[tokio::test]
+async fn alt_s_stashes_when_composer_non_empty() {
+    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.bottom_pane
+        .set_composer_text("draft to stash".to_string(), Vec::new(), Vec::new());
+
+    chat.handle_key_event(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT));
+
+    assert!(chat.bottom_pane.composer_text().is_empty());
+    assert_eq!(
+        chat.stashed_draft.as_ref().map(|draft| draft.text.as_str()),
+        Some("draft to stash")
+    );
+}
+
+#[tokio::test]
+async fn ctrl_s_restores_stashed_draft_when_composer_empty() {
+    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.bottom_pane
+        .set_composer_text("draft to restore".to_string(), Vec::new(), Vec::new());
+    assert!(chat.stash_current_draft());
+
+    chat.handle_key_event(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+
+    assert_eq!(chat.bottom_pane.composer_text(), "draft to restore");
+    assert!(chat.stashed_draft.is_none());
+}
+
+#[tokio::test]
+async fn second_stash_overwrites_the_first() {
+    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.bottom_pane
+        .set_composer_text("first draft".to_string(), Vec::new(), Vec::new());
+    assert!(chat.stash_current_draft());
+
+    chat.bottom_pane
+        .set_composer_text("second draft".to_string(), Vec::new(), Vec::new());
+    assert!(chat.stash_current_draft());
+    assert!(chat.restore_stashed_draft());
+
+    assert_eq!(chat.bottom_pane.composer_text(), "second draft");
+}
+
+#[tokio::test]
+async fn capture_and_restore_thread_input_state_preserve_stashed_draft() {
+    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.bottom_pane
+        .set_composer_text("draft to stash".to_string(), Vec::new(), Vec::new());
+    assert!(chat.stash_current_draft());
+
+    let snapshot = chat
+        .capture_thread_input_state()
+        .expect("thread input state snapshot");
+    let (mut restored, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    restored.restore_thread_input_state(Some(snapshot));
+
+    assert_eq!(
+        restored
+            .stashed_draft
+            .as_ref()
+            .map(|draft| draft.text.as_str()),
+        Some("draft to stash")
+    );
+    assert!(restored.bottom_pane.composer_text().is_empty());
+
+    restored.handle_key_event(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+
+    assert_eq!(restored.bottom_pane.composer_text(), "draft to stash");
+    assert!(restored.stashed_draft.is_none());
+}
+
+#[tokio::test]
+async fn successful_submitted_prompt_restores_stashed_draft() {
+    let (mut chat, _rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.thread_id = Some(ThreadId::new());
+    chat.bottom_pane
+        .set_composer_text("draft to restore".to_string(), Vec::new(), Vec::new());
+    assert!(chat.stash_current_draft());
+    chat.bottom_pane
+        .set_composer_text("submit now".to_string(), Vec::new(), Vec::new());
+
+    chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+    match next_submit_op(&mut op_rx) {
+        Op::UserTurn { items, .. } => assert_eq!(
+            items,
+            vec![UserInput::Text {
+                text: "submit now".to_string(),
+                text_elements: Vec::new(),
+            }]
+        ),
+        other => panic!("expected Op::UserTurn, got {other:?}"),
+    }
+    assert_eq!(chat.bottom_pane.composer_text(), "draft to restore");
+    assert!(chat.stashed_draft.is_none());
+}
+
+#[tokio::test]
+async fn successful_queued_prompt_restores_stashed_draft() {
+    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.thread_id = Some(ThreadId::new());
+    chat.bottom_pane
+        .set_composer_text("draft to restore".to_string(), Vec::new(), Vec::new());
+    assert!(chat.stash_current_draft());
+    chat.bottom_pane.set_task_running(/*running*/ true);
+    chat.bottom_pane
+        .set_composer_text("queue now".to_string(), Vec::new(), Vec::new());
+
+    chat.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+
+    assert_eq!(chat.queued_user_messages.len(), 1);
+    assert_eq!(chat.queued_user_messages.front().unwrap().text, "queue now");
+    assert_eq!(chat.bottom_pane.composer_text(), "draft to restore");
+    assert!(chat.stashed_draft.is_none());
+}
+
+#[tokio::test]
+async fn realtime_suppressed_submit_keeps_active_draft_and_stash() {
+    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.bottom_pane
+        .set_composer_text("draft to restore".to_string(), Vec::new(), Vec::new());
+    assert!(chat.stash_current_draft());
+    chat.bottom_pane
+        .set_composer_text("active draft".to_string(), Vec::new(), Vec::new());
+    chat.realtime_conversation.phase = RealtimeConversationPhase::Active;
+
+    chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+    assert_eq!(chat.bottom_pane.composer_text(), "active draft");
+    assert_eq!(
+        chat.stashed_draft.as_ref().map(|draft| draft.text.as_str()),
+        Some("draft to restore")
+    );
+}
+
+#[tokio::test]
+async fn rejected_local_submit_path_does_not_consume_stash() {
+    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.thread_id = Some(ThreadId::new());
+    let model_without_images = chat
+        .model_catalog
+        .try_list_models()
+        .expect("model catalog")
+        .into_iter()
+        .find(|preset| !preset.input_modalities.contains(&InputModality::Image))
+        .map(|preset| preset.model)
+        .expect("text-only model");
+    chat.active_collaboration_mask = None;
+    chat.current_collaboration_mode.settings.model = model_without_images;
+    chat.bottom_pane
+        .set_composer_text("draft to restore".to_string(), Vec::new(), Vec::new());
+    assert!(chat.stash_current_draft());
+    chat.bottom_pane
+        .set_composer_text("submit now".to_string(), Vec::new(), Vec::new());
+    chat.set_remote_image_urls(vec!["https://example.com/image.png".to_string()]);
+
+    chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+    assert_eq!(
+        chat.stashed_draft.as_ref().map(|draft| draft.text.as_str()),
+        Some("draft to restore")
+    );
+    assert_eq!(chat.bottom_pane.composer_text(), "submit now");
+    assert_eq!(
+        chat.remote_image_urls(),
+        vec!["https://example.com/image.png".to_string()]
     );
 }
 
